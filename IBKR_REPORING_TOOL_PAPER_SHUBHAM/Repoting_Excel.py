@@ -1634,6 +1634,13 @@ STRATEGY_NAME   = os.environ.get("IBKR_STRATEGY_NAME", "High Breakout")
 STRATEGY_SL_PCT = os.environ.get("IBKR_STRATEGY_SL_PCT", "0.25%")
 HIST_CLIENT_ID  = 997          # separate from the report's 998
 HIST_WAIT       = 30           # seconds per history request
+# IBKR API versions before 10 report stock bar volume in lots of 100 shares;
+# later versions report shares. Stored volume is always in shares.
+try:
+    from ibapi import get_version_string as _ib_ver
+    HIST_STK_VOLUME_LOT = 100 if int(_ib_ver().split(".")[0]) < 10 else 1
+except Exception:                                           # noqa: BLE001
+    HIST_STK_VOLUME_LOT = 100
 STRATEGY_HEADERS = [
     "Sr No", "Strategy Name", "Start Date", "End Date", "Num of Tickers", "Num of Trades",
     "Stop-Loss %", "Simulated Portfolio Return from Initial Capital", "Avg Volatility %",
@@ -1711,13 +1718,20 @@ def fetch_price_history(specs, start_date):
     """5-minute and daily bars for each contract since start_date, from the
     Gateway, cached in data/<account>/prices/<symbol>.json so each run only
     downloads what is new. specs: {symbol: {"conid", "secType"}}.
+    Stored bars: 5m [utc time, open, high, low, close, volume],
+                 1d [date, open, high, low, close, volume].
     Returns {symbol: {"5m": [(utc datetime, low, high, close)], "1d": [(date, close)]}},
     plus a list of symbols that could not be fetched."""
     today = dt.datetime.utcnow().date()
     need, cache = {}, {}
     for sym in specs:
         path = _price_cache_path(sym)
-        c = _read_json(path, {"5m": [], "1d": []})
+        c = _read_json(path, {"1d": [], "5m": []})
+        # files from before open/volume were stored are downloaded again in full
+        for kind in ("1d", "5m"):
+            if any(len(x) != 6 for x in c.get(kind, [])):
+                c[kind] = []
+            c.setdefault(kind, [])
         cache[sym] = c
         last5 = max((x[0] for x in c["5m"]), default=None)
         lastd = max((x[0] for x in c["1d"]), default=None)
@@ -1756,12 +1770,16 @@ def fetch_price_history(specs, start_date):
                         failed.append(f"{sym} {kind}: {app.errors[req]}")
                         break
                     for b in app.bars.get(req, []):
+                        vol = _bar_volume(b.volume)
+                        if vol is not None and sec == "STK":
+                            vol *= HIST_STK_VOLUME_LOT          # stored in shares
+                        ohlcv = [b.open, b.high, b.low, b.close, vol]
                         if kind == "5m":
                             t = dt.datetime.fromtimestamp(int(b.date), dt.timezone.utc).replace(tzinfo=None).isoformat()
-                            cache[sym]["5m"].append([t, b.low, b.high, b.close])
+                            cache[sym]["5m"].append([t] + ohlcv)
                         else:
                             d0 = str(b.date).strip()[:8]
-                            cache[sym]["1d"].append([f"{d0[:4]}-{d0[4:6]}-{d0[6:]}", b.close])
+                            cache[sym]["1d"].append([f"{d0[:4]}-{d0[4:6]}-{d0[6:]}"] + ohlcv)
                     days -= chunk
                     end_dt = today - dt.timedelta(days=(today - first).days + 1 - days)
                     end = f"{end_dt:%Y%m%d} 23:59:59 UTC"
@@ -1779,9 +1797,21 @@ def fetch_price_history(specs, start_date):
         c["5m"] = sorted({x[0]: x for x in c["5m"]}.values())
         c["1d"] = sorted({x[0]: x for x in c["1d"]}.values())
         _write_json_atomic(_price_cache_path(sym), c)
-        out[sym] = {"5m": [(dt.datetime.fromisoformat(t), lo, hi, cl) for t, lo, hi, cl in c["5m"]],
-                    "1d": [(dt.date.fromisoformat(d), cl) for d, cl in c["1d"]]}
+        out[sym] = {"5m": [(dt.datetime.fromisoformat(t), lo, hi, cl) for t, op, hi, lo, cl, vol in c["5m"]],
+                    "1d": [(dt.date.fromisoformat(d), cl) for d, op, hi, lo, cl, vol in c["1d"]]}
     return out, failed
+
+
+def _bar_volume(v):
+    """Bar volume as a plain number (IBKR may send a Decimal); None when
+    IBKR has no volume for the bar (-1, e.g. FX midpoint bars)."""
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return None
+    if f < 0:
+        return None
+    return int(f) if f.is_integer() else f
 
 
 def strategy_price_specs(all_rows, window_rows, portfolio=None):
