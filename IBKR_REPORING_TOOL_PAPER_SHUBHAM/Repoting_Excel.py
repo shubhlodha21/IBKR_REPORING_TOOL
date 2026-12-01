@@ -1851,7 +1851,9 @@ def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, k
     fills = sorted(((_fill_time_utc(r), r) for r in all_rows), key=lambda x: x[0])
     lots = defaultdict(list)                  # symbol -> [[signed qty, price, mult]]
     in_window = {id(r) for r in window_rows}
-    cum = 0.0                                 # realized + commission since start (USD)
+    # since the start (USD): realized price difference (before commission)
+    # minus every commission paid, so each commission is counted exactly once
+    cum = 0.0
 
     def _apply(r):
         nonlocal cum
@@ -1861,9 +1863,12 @@ def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, k
         side = 1 if (r.get("buySell") or "").upper() in ("BUY", "BOT", "B") else -1
         mult = _flt(r.get("multiplier")) or 1.0
         rem = qty
+        gross = 0.0
         q = lots[sym]
         while rem > 1e-9 and q and (q[0][0] > 0) != (side > 0):
             take = min(rem, abs(q[0][0]))
+            gross += (take * (px - q[0][1]) * (1 if q[0][0] > 0 else -1)
+                      * q[0][2] * _usd_factor(sym, px))
             q[0][0] += take * side
             rem -= take
             if abs(q[0][0]) <= 1e-9:
@@ -1871,7 +1876,7 @@ def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, k
         if rem > 1e-9:
             q.append([rem * side, px, mult])
         if id(r) in in_window:
-            cum += _row_realized_pnl(r) - abs(_flt(r.get("ibCommission") or r.get("commission") or 0))
+            cum += gross - abs(_flt(r.get("ibCommission") or r.get("commission") or 0))
 
     def _cost():
         return sum(abs(l[0]) * l[1] * l[2] * _usd_factor(s, l[1]) for s, q in lots.items() for l in q)
@@ -2251,9 +2256,11 @@ def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
         ("Realized P&L",         f"{at_pnl:,.2f}",           ""),
         ("Unrealized P&L",       ("N/A (Gateway not connected)" if at_unreal is None
                                   else f"{at_unreal:,.2f}"),  ""),
-        # NAV = starting capital + Commission (negative) + Realized + Unrealized
+        # NAV = starting capital + Realized + Unrealized. Both are already net
+        # of commission (IBKR's realized figure; IBKR's average cost includes
+        # the opening commission), so Commission is not added a second time.
         ("NAV",                  ("N/A (Gateway not connected)" if at_unreal is None
-                                  else f"{START_CAPITAL + at_comm + at_pnl + at_unreal:,.2f}"), ""),
+                                  else f"{START_CAPITAL + at_pnl + at_unreal:,.2f}"), ""),
         ("Open Positions",       ("N/A" if portfolio is None else len(portfolio)), ""),
     ]
 
@@ -2298,7 +2305,7 @@ def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
 
     # ── Strategy performance table, below the summary ───────────────────
     if strategy is not None:
-        nav = (None if at_unreal is None else START_CAPITAL + at_comm + at_pnl + at_unreal)
+        nav = (None if at_unreal is None else START_CAPITAL + at_pnl + at_unreal)
         values = _strategy_row(strategy, nav)
         n = len(STRATEGY_HEADERS)
         r_idx += 1
