@@ -1560,8 +1560,15 @@ def _color_pnl_cell(cell):
 _TAB_PREFIX = "paper_"
 
 
+# Starting capital of the paper account, for the NAV row on the Summary sheet
+# (.env IBKR_START_CAPITAL to change it).
+START_CAPITAL = float(os.environ.get("IBKR_START_CAPITAL", "250000") or 250000)
+
+
 def _tab(name):
     """Worksheet tab name: the internal sheet key prefixed with 'paper_'."""
+    if name == "Summary":                 # the account summary tab has no prefix
+        return "Summary"
     return f"{_TAB_PREFIX}{name}"
 
 
@@ -1672,7 +1679,7 @@ def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_
     # All Trades, All Trades Detail, Trade Summary.
     wb = Workbook()
     _fill_index_sheet(wb.active,
-                      ["Dashboard", "Pending Order", "Open Position",
+                      ["Summary", "Pending Order", "Open Position",
                        "All Trades", "All Trades Detail", "Trade Summary"],
                       account_id)
     _fill_dashboard_sheet(wb.create_sheet(), account_id, account_data, pending_rows,
@@ -1821,7 +1828,7 @@ def _fill_index_sheet(ws, sheet_titles, account_id="N/A"):
 # ── Dashboard sheet ────────────────────────────────────────────────────
 def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
                           agg_7, agg_today, agg_all, num_all_trades, portfolio=None):
-    ws.title  = _tab("Dashboard")
+    ws.title  = _tab("Summary")
     now_ist   = dt.datetime.now(_IST)
     n_cols    = 2   # Parameter | Value
 
@@ -1853,6 +1860,9 @@ def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
         ("Realized P&L",         f"{at_pnl:,.2f}",           ""),
         ("Unrealized P&L",       ("N/A (Gateway not connected)" if at_unreal is None
                                   else f"{at_unreal:,.2f}"),  ""),
+        # NAV = starting capital + Commission (negative) + Realized + Unrealized
+        ("NAV",                  ("N/A (Gateway not connected)" if at_unreal is None
+                                  else f"{START_CAPITAL + at_comm + at_pnl + at_unreal:,.2f}"), ""),
         ("Open Positions",       ("N/A" if portfolio is None else len(portfolio)), ""),
     ]
 
