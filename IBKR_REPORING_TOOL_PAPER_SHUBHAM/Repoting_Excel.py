@@ -43,6 +43,7 @@ from openpyxl.utils import get_column_letter
 from ibapi.client import EClient
 from ibapi.wrapper import EWrapper
 from ibapi.execution import ExecutionFilter
+from ibapi.contract import Contract
 
 # ----------------------------------------------------------------------
 # CONFIG  (set IBKR_TOKEN and IBKR_QUERY_ID as environment variables)
@@ -1626,6 +1627,348 @@ def _apply_autofilter(ws, n_cols, header_row=2):
     ws.auto_filter.ref = f"A{header_row}:{last_col}{last_row}"
 
 
+# ----------------------------------------------------------------------
+# Strategy performance table (Summary sheet)
+# ----------------------------------------------------------------------
+STRATEGY_NAME   = os.environ.get("IBKR_STRATEGY_NAME", "High Breakout")
+STRATEGY_SL_PCT = os.environ.get("IBKR_STRATEGY_SL_PCT", "0.25%")
+HIST_CLIENT_ID  = 997          # separate from the report's 998
+HIST_WAIT       = 30           # seconds per history request
+STRATEGY_HEADERS = [
+    "Sr No", "Strategy Name", "Start Date", "End Date", "Num of Tickers", "Num of Trades",
+    "Stop-Loss %", "Simulated Portfolio Return from Initial Capital", "Avg Volatility %",
+    "Avg Buy & Hold Return %", "Portfolio Capital ($)", "Final Portfolio Capital",
+    "CAGR %", "Avg Capital Used at Cost ($)", "Max Capital Used at Cost ($)",
+    "Avg Overnight Capital Required ($)",
+    "Portfolio Max DD % from Initial Capital (Simulation)", "Peak to Trough %"]
+
+
+def _us_eastern_offset(naive_utc_or_local):
+    """Hours to ADD to New York local time to get UTC (EDT 4, EST 5).
+    DST: second Sunday of March 02:00 -> first Sunday of November 02:00."""
+    y = naive_utc_or_local.year
+    mar = dt.datetime(y, 3, 8) + dt.timedelta(days=(6 - dt.date(y, 3, 8).weekday()) % 7)
+    nov = dt.datetime(y, 11, 1) + dt.timedelta(days=(6 - dt.date(y, 11, 1).weekday()) % 7)
+    in_dst = mar.replace(hour=2) <= naive_utc_or_local < nov.replace(hour=2)
+    return 4 if in_dst else 5
+
+
+def _fill_time_utc(r):
+    """Fill time in UTC. Flex writes New York time ('20/11/2026;095129');
+    fills captured live from the Gateway are already UTC ('20261124 15:26:25')."""
+    t = _trade_sort_dt(r)
+    if t == dt.datetime.min:
+        return t
+    raw = str(r.get("dateTime") or "")
+    if ";" in raw or "/" in raw:
+        return t + dt.timedelta(hours=_us_eastern_offset(t))
+    return t
+
+
+def _ny_close_utc(d):
+    """16:00 New York on date d, in UTC."""
+    t = dt.datetime.combine(d, dt.time(16, 0))
+    return t + dt.timedelta(hours=_us_eastern_offset(t))
+
+
+def _usd_factor(symbol, price):
+    """Converts an amount in the contract's quote currency to USD. For a pair
+    quoted against USD as base (USD.JPY) the quote currency is JPY, so divide by
+    the price; everything else in the report is USD-quoted."""
+    return (1.0 / price) if (str(symbol).upper().startswith("USD.") and price) else 1.0
+
+
+class _HistApp(EWrapper, EClient):
+    def __init__(self):
+        EClient.__init__(self, self)
+        self.ready = threading.Event()
+        self.bars, self.done, self.errors = defaultdict(list), {}, {}
+
+    def nextValidId(self, orderId):
+        self.ready.set()
+
+    def historicalData(self, reqId, bar):
+        self.bars[reqId].append(bar)
+
+    def historicalDataEnd(self, reqId, start, end):
+        if reqId in self.done:
+            self.done[reqId].set()
+
+    def error(self, reqId, errorCode, errorString, advancedOrderRejectJson=""):
+        if errorCode in (2104, 2106, 2107, 2108, 2158, 2119, 2174, 2100):
+            return
+        self.errors[reqId] = f"{errorCode}: {errorString}"
+        if reqId in self.done:
+            self.done[reqId].set()
+
+
+def _price_cache_path(symbol):
+    safe = re.sub(r"[^A-Za-z0-9._-]", "_", str(symbol))
+    return os.path.join(ACCOUNT_DIR or DATA_DIR, "prices", f"{safe}.json")
+
+
+def fetch_price_history(specs, start_date):
+    """5-minute and daily bars for each contract since start_date, from the
+    Gateway, cached in data/<account>/prices/<symbol>.json so each run only
+    downloads what is new. specs: {symbol: {"conid", "secType"}}.
+    Returns {symbol: {"5m": [(utc datetime, low, high, close)], "1d": [(date, close)]}},
+    plus a list of symbols that could not be fetched."""
+    today = dt.datetime.utcnow().date()
+    need, cache = {}, {}
+    for sym in specs:
+        path = _price_cache_path(sym)
+        c = _read_json(path, {"5m": [], "1d": []})
+        cache[sym] = c
+        last5 = max((x[0] for x in c["5m"]), default=None)
+        lastd = max((x[0] for x in c["1d"]), default=None)
+        need[sym] = (last5, lastd)
+
+    app = _HistApp()
+    failed = []
+    try:
+        app.connect(HOST, PORT, HIST_CLIENT_ID)
+        threading.Thread(target=app.run, daemon=True).start()
+        if not app.ready.wait(15):
+            raise RuntimeError("Gateway did not answer")
+        req = 0
+        for sym, spec in specs.items():
+            c = Contract()
+            c.conId = int(float(spec["conid"]))
+            sec = (spec.get("secType") or "STK").upper()
+            c.exchange = "IDEALPRO" if sec == "CASH" else "SMART"
+            what = "TRADES" if sec == "STK" else "MIDPOINT"
+            last5, lastd = need[sym]
+            first5 = (dt.datetime.fromisoformat(last5).date() if last5
+                      else start_date - dt.timedelta(days=1))
+            firstd = (dt.date.fromisoformat(lastd) if lastd
+                      else start_date - dt.timedelta(days=10))
+            for kind, bar_size, first in (("5m", "5 mins", first5), ("1d", "1 day", firstd)):
+                days = max((today - first).days + 1, 1)
+                end = ""
+                while days > 0:
+                    chunk = min(days, 30)
+                    req += 1
+                    app.done[req] = threading.Event()
+                    app.reqHistoricalData(req, c, end, f"{chunk} D", bar_size, what,
+                                          1, 2 if kind == "5m" else 1, False, [])
+                    app.done[req].wait(HIST_WAIT)
+                    if req in app.errors:
+                        failed.append(f"{sym} {kind}: {app.errors[req]}")
+                        break
+                    for b in app.bars.get(req, []):
+                        if kind == "5m":
+                            t = dt.datetime.fromtimestamp(int(b.date), dt.timezone.utc).replace(tzinfo=None).isoformat()
+                            cache[sym]["5m"].append([t, b.low, b.high, b.close])
+                        else:
+                            d0 = str(b.date).strip()[:8]
+                            cache[sym]["1d"].append([f"{d0[:4]}-{d0[4:6]}-{d0[6:]}", b.close])
+                    days -= chunk
+                    end_dt = today - dt.timedelta(days=(today - first).days + 1 - days)
+                    end = f"{end_dt:%Y%m%d} 23:59:59 UTC"
+    except Exception as e:                                  # noqa: BLE001
+        failed.append(f"history: {e}")
+    finally:
+        try:
+            app.disconnect()
+        except Exception:                                   # noqa: BLE001
+            pass
+
+    out = {}
+    for sym, c in cache.items():
+        # de-duplicate (re-fetched last day replaces the cached copy) and save
+        c["5m"] = sorted({x[0]: x for x in c["5m"]}.values())
+        c["1d"] = sorted({x[0]: x for x in c["1d"]}.values())
+        _write_json_atomic(_price_cache_path(sym), c)
+        out[sym] = {"5m": [(dt.datetime.fromisoformat(t), lo, hi, cl) for t, lo, hi, cl in c["5m"]],
+                    "1d": [(dt.date.fromisoformat(d), cl) for d, cl in c["1d"]]}
+    return out, failed
+
+
+def strategy_price_specs(all_rows, window_rows, portfolio=None):
+    """Contracts that need price history: every contract traded since the start
+    date, plus any position opened earlier that IBKR still reports as open (old
+    FX conversions or a stray residual in the trade history are not positions).
+    {symbol: {conid, secType}}"""
+    start_utc = dt.datetime.combine(DATA_FROM, dt.time(0, 0))
+    start_utc += dt.timedelta(hours=_us_eastern_offset(start_utc))
+    net = defaultdict(float)
+    for r in all_rows:
+        if _fill_time_utc(r) < start_utc:
+            side = 1 if (r.get("buySell") or "").upper() in ("BUY", "BOT", "B") else -1
+            net[r.get("symbol")] += side * abs(_flt(r.get("quantity")))
+    held = {str(k).upper() for k in (portfolio or {})}
+    syms = ({r.get("symbol") for r in window_rows}
+            | {s for s, q in net.items() if abs(q) > 1e-9 and str(s).upper() in held})
+    specs = {}
+    for r in sorted(all_rows, key=_trade_sort_dt):
+        s = r.get("symbol")
+        if s in syms and r.get("conid"):
+            specs[s] = {"conid": r.get("conid"), "secType": r.get("assetCategory") or "STK"}
+    return specs
+
+
+def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, keep=None):
+    """Everything in the strategy table except the NAV-based figures, which
+    the Summary sheet adds from its own totals. See STRATEGY_HEADERS."""
+    start = DATA_FROM
+    end = dt.datetime.utcnow()
+    start_utc = dt.datetime.combine(start, dt.time(0, 0))
+    start_utc += dt.timedelta(hours=_us_eastern_offset(start_utc))
+    win_syms = sorted({r.get("symbol") for r in window_rows if r.get("symbol")})
+    m = {"tickers": len(win_syms), "trades": len(window_rows), "history_failed": failed or []}
+
+    # ── FIFO lots over the whole history, clock running from the start date ──
+    fills = sorted(((_fill_time_utc(r), r) for r in all_rows), key=lambda x: x[0])
+    lots = defaultdict(list)                  # symbol -> [[signed qty, price, mult]]
+    in_window = {id(r) for r in window_rows}
+    cum = 0.0                                 # realized + commission since start (USD)
+
+    def _apply(r):
+        nonlocal cum
+        sym = r.get("symbol") or ""
+        qty = abs(_flt(r.get("quantity")))
+        px = abs(_flt(r.get("tradePrice")))
+        side = 1 if (r.get("buySell") or "").upper() in ("BUY", "BOT", "B") else -1
+        mult = _flt(r.get("multiplier")) or 1.0
+        rem = qty
+        q = lots[sym]
+        while rem > 1e-9 and q and (q[0][0] > 0) != (side > 0):
+            take = min(rem, abs(q[0][0]))
+            q[0][0] += take * side
+            rem -= take
+            if abs(q[0][0]) <= 1e-9:
+                q.pop(0)
+        if rem > 1e-9:
+            q.append([rem * side, px, mult])
+        if id(r) in in_window:
+            cum += _row_realized_pnl(r) - abs(_flt(r.get("ibCommission") or r.get("commission") or 0))
+
+    def _cost():
+        return sum(abs(l[0]) * l[1] * l[2] * _usd_factor(s, l[1]) for s, q in lots.items() for l in q)
+
+    def _scope():
+        if keep is not None:
+            for s in list(lots):
+                if s not in keep:
+                    del lots[s]
+
+    i = 0
+    while i < len(fills) and fills[i][0] < start_utc:
+        _apply(fills[i][1]); i += 1
+    _scope()
+
+    # ── capital at cost: event timeline from the start ──
+    cost_points = [(start_utc, _cost())]
+    j = i
+    while j < len(fills):
+        _apply(fills[j][1]); cost_points.append((fills[j][0], _cost())); j += 1
+    span = (end - start_utc).total_seconds()
+    tw = 0.0
+    for k, (t, c) in enumerate(cost_points):
+        t_next = cost_points[k + 1][0] if k + 1 < len(cost_points) else end
+        tw += c * max((t_next - t).total_seconds(), 0)
+    m["avg_cap"] = tw / span if span > 0 else 0.0
+    m["max_cap"] = max(c for _, c in cost_points)
+
+    def _cost_at(t):
+        c = cost_points[0][1]
+        for tt, cc in cost_points:
+            if tt <= t:
+                c = cc
+            else:
+                break
+        return c
+
+    # trading days in the period = days with a daily bar for any traded symbol
+    days = sorted({d for s in win_syms for d, _ in (history or {}).get(s, {}).get("1d", [])
+                   if start <= d <= end.date() and _ny_close_utc(d) <= end})
+    if not days:
+        d = start
+        while d <= end.date():
+            if d.weekday() < 5 and _ny_close_utc(d) <= end:
+                days.append(d)
+            d += dt.timedelta(days=1)
+    m["avg_overnight"] = (sum(_cost_at(_ny_close_utc(d)) for d in days) / len(days)) if days else 0.0
+
+    # ── volatility and buy & hold from daily closes ──
+    vols, bhs = [], []
+    for s in win_syms:
+        d1 = [(d, c) for d, c in (history or {}).get(s, {}).get("1d", []) if c]
+        before = [c for d, c in d1 if d < start]
+        inside = [c for d, c in d1 if start <= d <= end.date()]
+        closes = ([before[-1]] if before else []) + inside
+        if len(closes) >= 3:
+            rets = [closes[k] / closes[k - 1] - 1 for k in range(1, len(closes))]
+            mu = sum(rets) / len(rets)
+            sd = (sum((x - mu) ** 2 for x in rets) / (len(rets) - 1)) ** 0.5
+            vols.append(sd * (252 ** 0.5) * 100)
+        if len(closes) >= 2:
+            bhs.append((closes[-1] / closes[0] - 1) * 100)
+    m["avg_vol"] = (sum(vols) / len(vols)) if vols else None
+    m["avg_bh"] = (sum(bhs) / len(bhs)) if bhs else None
+
+    # ── intraday equity curve (5-minute bars, worst price in each bar) ──
+    lots.clear(); cum = 0.0
+    i = 0
+    while i < len(fills) and fills[i][0] < start_utc:
+        _apply(fills[i][1]); i += 1
+    _scope()
+    cum = 0.0
+    needed = set(win_syms) | {s for s, q in lots.items() if q}
+    bars_at = defaultdict(dict)
+    have = set()
+    for s in needed:
+        for t, lo, hi, cl in (history or {}).get(s, {}).get("5m", []):
+            if start_utc <= t <= end:
+                bars_at[t][s] = (lo, hi, cl)
+                have.add(s)
+    last = {}
+    for t, r in fills[:i]:
+        last[r.get("symbol")] = abs(_flt(r.get("tradePrice")))
+    timeline = sorted(set(bars_at) | {t for t, _ in fills[i:]})
+    eq_min, peak, worst_dd, eq = START_CAPITAL, START_CAPITAL, 0.0, START_CAPITAL
+    j = i
+    for t in timeline:
+        while j < len(fills) and fills[j][0] <= t:
+            _apply(fills[j][1]); last[fills[j][1].get("symbol")] = abs(_flt(fills[j][1].get("tradePrice"))); j += 1
+        worst_unreal = 0.0
+        for s, q in lots.items():
+            if not q:
+                continue
+            b = bars_at.get(t, {}).get(s)
+            for qty, px, mult in q:
+                p = (b[0] if qty > 0 else b[1]) if b else last.get(s, px)
+                worst_unreal += qty * (p - px) * mult * _usd_factor(s, p)
+        for s, b in bars_at.get(t, {}).items():
+            last[s] = b[2]
+        eq = START_CAPITAL + cum + worst_unreal
+        eq_min = min(eq_min, eq)
+        peak = max(peak, eq)
+        worst_dd = min(worst_dd, eq / peak - 1)
+    m["max_dd_initial"] = (min(eq_min, START_CAPITAL) / START_CAPITAL - 1) * 100
+    m["peak_to_trough"] = worst_dd * 100
+    m["missing_prices"] = sorted(s for s in needed if s not in have)
+    m["days"] = max((end.date() - start).days, 1)
+    return m
+
+
+def _strategy_row(m, nav):
+    """The one table row, with the NAV-based figures filled in."""
+    def pct(v):
+        return "N/A" if v is None else f"{v:.2f}%"
+    def usd(v):
+        return "N/A" if v is None else f"{v:,.2f}"
+    ret = None if nav is None else (nav / START_CAPITAL - 1) * 100
+    cagr = None if nav is None or nav <= 0 else ((nav / START_CAPITAL) ** (365 / m["days"]) - 1) * 100
+    dd_ok = not m.get("missing_prices")
+    return [1, STRATEGY_NAME, DATA_FROM.strftime("%d-%b-%Y"),
+            dt.datetime.now(_IST).strftime("%d-%b-%Y"), m["tickers"], m["trades"],
+            STRATEGY_SL_PCT, pct(ret), pct(m["avg_vol"]), pct(m["avg_bh"]),
+            usd(START_CAPITAL), usd(nav), pct(cagr), usd(m["avg_cap"]), usd(m["max_cap"]),
+            usd(m["avg_overnight"]), pct(m["max_dd_initial"]) if dd_ok else "N/A",
+            pct(m["peak_to_trough"]) if dd_ok else "N/A"]
+
+
 def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_lookup=None,
                 portfolio=None):
     today     = dt.date.today()
@@ -1661,6 +2004,22 @@ def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_
     agg_today = aggregate(rows_today)
     agg_7     = aggregate(rows_7)
     agg_all   = aggregate(rows, portfolio)  # all trades since DATA_FROM
+
+    # Strategy performance table (Summary sheet): prices from the Gateway.
+    strategy = None
+    try:
+        specs = strategy_price_specs(all_rows, rows, portfolio)
+        if os.environ.get("IBKR_SKIP_HISTORY"):
+            history, failed = {}, ["price history skipped (IBKR_SKIP_HISTORY)"]
+        else:
+            history, failed = fetch_price_history(specs, DATA_FROM)
+        strategy = compute_strategy_metrics(all_rows, rows, history, failed, keep=set(specs))
+        print(f"  [Strategy] {strategy['tickers']} ticker(s), {strategy['trades']} fill(s); "
+              f"prices for {len(history)} contract(s)"
+              + (f"; missing: {strategy['missing_prices']}" if strategy["missing_prices"] else "")
+              + (f"; problems: {failed[:3]}" if failed else ""))
+    except Exception as e:                                  # noqa: BLE001
+        print(f"[Strategy] could not compute the strategy table: {e}", file=sys.stderr)
     pending_rows = add_pnl_to_pending(pending_rows, agg_all, portfolio)
 
     # Carry forward the manual trigger/limit prices (All Trades) from the
@@ -1683,7 +2042,8 @@ def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_
                        "All Trades", "All Trades Detail", "Trade Summary"],
                       account_id)
     _fill_dashboard_sheet(wb.create_sheet(), account_id, account_data, pending_rows,
-                          agg_7, agg_today, agg_all, len(all_trade_rows), portfolio)
+                          agg_7, agg_today, agg_all, len(all_trade_rows), portfolio,
+                          strategy)
     _fill_pending_sheet(wb.create_sheet(),            pending_rows)
     _fill_running_positions_sheet(wb.create_sheet(),  rows, portfolio)
     _fill_trade_list_sheet(wb.create_sheet(), "All Trades", all_trade_rows)
@@ -1827,7 +2187,8 @@ def _fill_index_sheet(ws, sheet_titles, account_id="N/A"):
 
 # ── Dashboard sheet ────────────────────────────────────────────────────
 def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
-                          agg_7, agg_today, agg_all, num_all_trades, portfolio=None):
+                          agg_7, agg_today, agg_all, num_all_trades, portfolio=None,
+                          strategy=None):
     ws.title  = _tab("Summary")
     now_ist   = dt.datetime.now(_IST)
     n_cols    = 2   # Parameter | Value
@@ -1904,6 +2265,33 @@ def _fill_dashboard_sheet(ws, account_id, account_data, pending_rows,
                 _color_pnl_cell(cb)
             ws.row_dimensions[r_idx].height = 16
             r_idx += 1
+
+    # ── Strategy performance table, below the summary ───────────────────
+    if strategy is not None:
+        nav = (None if at_unreal is None else START_CAPITAL + at_comm + at_pnl + at_unreal)
+        values = _strategy_row(strategy, nav)
+        n = len(STRATEGY_HEADERS)
+        r_idx += 1
+        for col in range(1, n + 1):
+            cell = ws.cell(row=r_idx, column=col, value="STRATEGY PERFORMANCE" if col == 1 else "")
+            cell.font, cell.fill, cell.alignment = (Font(bold=True, size=10, color="FFFFFF", name="Calibri"),
+                                                    _NAVY, _LEFT)
+        r_idx += 1
+        for col, h in enumerate(STRATEGY_HEADERS, start=1):
+            cell = ws.cell(row=r_idx, column=col, value=h)
+            cell.font, cell.fill, cell.alignment = _HDR_FONT, _NAVY, _CENTER
+            cell.border = _CELL_BORDER
+        ws.row_dimensions[r_idx].height = 45
+        r_idx += 1
+        for col, v in enumerate(values, start=1):
+            cell = ws.cell(row=r_idx, column=col, value=v)
+            cell.font, cell.alignment, cell.border = _DATA_FONT, _CENTER, _CELL_BORDER
+            if STRATEGY_HEADERS[col - 1] in ("Simulated Portfolio Return from Initial Capital",
+                                             "CAGR %", "Portfolio Max DD % from Initial Capital (Simulation)",
+                                             "Peak to Trough %"):
+                _color_pnl_cell(cell)
+        for col in range(3, n + 1):
+            ws.column_dimensions[get_column_letter(col)].width = 17
 
     ws.column_dimensions["A"].width = 34
     ws.column_dimensions["B"].width = 22
