@@ -98,6 +98,16 @@ EXEC_WAIT  = 15          # seconds to wait for executions (0.5 s timer + fills +
 
 _UNSET = (0, 1.7976931348623157e308)
 
+# Symbols left out of the report completely: no sheet, total or strategy
+# figure includes them. Their fills and orders are still stored as usual.
+EXCLUDED_SYMBOLS = {s.strip().upper()
+                    for s in (os.environ.get("IBKR_EXCLUDE_SYMBOLS", "ANT") or "").split(",")
+                    if s.strip()}
+
+
+def _excluded(symbol):
+    return str(symbol or "").strip().upper() in EXCLUDED_SYMBOLS
+
 
 def _sym_key(contract):
     """Symbol as the Flex statement writes it: FX pairs by their pair name
@@ -2551,7 +2561,8 @@ def main():
     flex_mine = [r for r in flex_rows if mine(r.get("accountId") or flex_account)]
 
     link_parent_orders(orders_by_symbol)
-    pending_rows = build_pending_rows(orders_by_symbol)
+    pending_rows = build_pending_rows({s: legs for s, legs in orders_by_symbol.items()
+                                       if not _excluded(s)})
     print(f"  Live: {len(pending_rows)} pending order rows | {len(executions)} fill(s) today | "
           f"{len(completed_orders)} completed order(s) | {len(account_data)} account tag(s).")
     print(f"  Flex: {len(flex_mine)} of {len(flex_rows)} trade record(s) belong to {ACCOUNT}.")
@@ -2615,7 +2626,14 @@ def main():
               f"the Flex statement - check the Flex Query's account and period.",
               file=sys.stderr)
 
-    rows = list(store.values())
+    # Excluded symbols (IBKR_EXCLUDE_SYMBOLS, default ANT) stay in the store
+    # but are left out of every sheet and calculation.
+    rows = [r for r in store.values()
+            if not _excluded(r.get("symbol") or r.get("description"))]
+    if portfolio is not None:
+        portfolio = {k: v for k, v in portfolio.items() if not _excluded(k)}
+    n_out = len(store) - len(rows)
+    print(f"  [Exclude] {sorted(EXCLUDED_SYMBOLS) or 'none'}: {n_out} fill(s) left out of the report.")
     if not rows:
         print("No trades stored yet for this account.")
     write_excel(rows, pending_rows, [], ACCOUNT, account_data, order_lookup,
