@@ -1847,7 +1847,8 @@ def strategy_price_specs(all_rows, window_rows, portfolio=None):
     return specs
 
 
-def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, keep=None):
+def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, keep=None,
+                             live_prices=None):
     """Everything in the strategy table except the NAV-based figures, which
     the Summary sheet adds from its own totals. See STRATEGY_HEADERS."""
     start = DATA_FROM
@@ -1990,6 +1991,21 @@ def compute_strategy_metrics(all_rows, window_rows, history=None, failed=None, k
         eq_min = min(eq_min, eq)
         peak = max(peak, eq)
         worst_dd = min(worst_dd, eq / peak - 1)
+    # Final point: now, at IBKR's live prices (the prices NAV uses). The bars
+    # end at the last regular-hours close, so a move after it (after-hours,
+    # pre-market) is only seen here; without it the current loss could be
+    # deeper than the reported drawdown.
+    if live_prices:
+        now_unreal = 0.0
+        for s, q in lots.items():
+            for qty, px, mult in q:
+                p = _flt(live_prices.get(s)) or last.get(s, px)
+                now_unreal += qty * (p - px) * mult * _usd_factor(s, p)
+        eq = START_CAPITAL + cum + now_unreal
+        eq_min = min(eq_min, eq)
+        peak = max(peak, eq)
+        worst_dd = min(worst_dd, eq / peak - 1)
+    m["peak_equity"] = peak
     m["max_dd_initial"] = (min(eq_min, START_CAPITAL) / START_CAPITAL - 1) * 100
     m["peak_to_trough"] = worst_dd * 100
     m["missing_prices"] = sorted(s for s in needed if s not in have)
@@ -2006,12 +2022,19 @@ def _strategy_row(m, nav):
     ret = None if nav is None else (nav / START_CAPITAL - 1) * 100
     cagr = None if nav is None or nav <= 0 else ((nav / START_CAPITAL) ** (365 / m["days"]) - 1) * 100
     dd_ok = not m.get("missing_prices")
+    max_dd, ptt = m["max_dd_initial"], m["peak_to_trough"]
+    if nav is not None:
+        # The current NAV is the last point of the equity curve, so the
+        # drawdowns are at least as deep as the loss it shows right now.
+        max_dd = min(max_dd, (min(nav, START_CAPITAL) / START_CAPITAL - 1) * 100)
+        peak = max(m.get("peak_equity") or START_CAPITAL, nav)
+        ptt = min(ptt, (nav / peak - 1) * 100)
     return [1, STRATEGY_NAME, DATA_FROM.strftime("%d-%b-%Y"),
             dt.datetime.now(_IST).strftime("%d-%b-%Y"), m["tickers"], m["trades"],
             STRATEGY_SL_PCT, pct(ret), pct(m["avg_vol"]), pct(m["avg_bh"]),
             usd(START_CAPITAL), usd(nav), pct(cagr), usd(m["avg_cap"]), usd(m["max_cap"]),
-            usd(m["avg_overnight"]), pct(m["max_dd_initial"]) if dd_ok else "N/A",
-            pct(m["peak_to_trough"]) if dd_ok else "N/A"]
+            usd(m["avg_overnight"]), pct(max_dd) if dd_ok else "N/A",
+            pct(ptt) if dd_ok else "N/A"]
 
 
 def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_lookup=None,
@@ -2058,7 +2081,9 @@ def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_
             history, failed = {}, ["price history skipped (IBKR_SKIP_HISTORY)"]
         else:
             history, failed = fetch_price_history(specs, DATA_FROM)
-        strategy = compute_strategy_metrics(all_rows, rows, history, failed, keep=set(specs))
+        live = {k: v.get("marketPrice") for k, v in (portfolio or {}).items()}
+        strategy = compute_strategy_metrics(all_rows, rows, history, failed, keep=set(specs),
+                                            live_prices=live)
         print(f"  [Strategy] {strategy['tickers']} ticker(s), {strategy['trades']} fill(s); "
               f"prices for {len(history)} contract(s)"
               + (f"; missing: {strategy['missing_prices']}" if strategy["missing_prices"] else "")
