@@ -101,12 +101,17 @@ _UNSET = (0, 1.7976931348623157e308)
 # Symbols left out of the report completely: no sheet, total or strategy
 # figure includes them. Their fills and orders are still stored as usual.
 EXCLUDED_SYMBOLS = {s.strip().upper()
-                    for s in (os.environ.get("IBKR_EXCLUDE_SYMBOLS", "ANT") or "").split(",")
+                    for s in (os.environ.get("IBKR_EXCLUDE_SYMBOLS",
+                                             "ANT,XAG,XAU,QCOM,CPRT") or "").split(",")
                     if s.strip()}
 
 
 def _excluded(symbol):
-    return str(symbol or "").strip().upper() in EXCLUDED_SYMBOLS
+    """True for an excluded symbol in any of the forms IBKR uses for it:
+    XAG -> XAGUSD (metal), XAG.USD (pair); QCOM -> QCOMn (CFD)."""
+    s = str(symbol or "").strip().upper()
+    return any(s == e or s == e + "USD" or s.startswith(e + ".") or s == e + "N"
+               for e in EXCLUDED_SYMBOLS)
 
 
 def _sym_key(contract):
