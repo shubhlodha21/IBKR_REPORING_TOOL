@@ -1829,6 +1829,13 @@ def _bar_volume(v):
     return int(f) if f.is_integer() else f
 
 
+def _is_fx_dust(r):
+    """A currency-conversion clean-up IBKR makes on its own: an FX fill of
+    less than one unit (e.g. SELL 0.59 NZD.USD)."""
+    return ((r.get("assetCategory") or "").upper() == "CASH"
+            and abs(_flt(r.get("quantity"))) < 1)
+
+
 def strategy_price_specs(all_rows, window_rows, portfolio=None):
     """Contracts that need price history: every contract traded since the start
     date, plus any position opened earlier that IBKR still reports as open (old
@@ -2079,16 +2086,21 @@ def write_excel(rows, pending_rows, trade_rows, account_id, account_data, order_
     agg_all   = aggregate(rows, portfolio)  # all trades since DATA_FROM
 
     # Strategy performance table (Summary sheet): prices from the Gateway.
+    # The strategy starts on the start date with no positions: only fills from
+    # then on count, so older history (e.g. FX trades that don't net to zero in
+    # the stored data) can never come back as a position. Currency-conversion
+    # dust (an FX fill under 1 unit) is not a strategy trade.
+    strat_rows = [r for r in rows if not _is_fx_dust(r)]
     strategy = None
     try:
-        specs = strategy_price_specs(all_rows, rows, portfolio)
+        specs = strategy_price_specs(strat_rows, strat_rows)
         if os.environ.get("IBKR_SKIP_HISTORY"):
             history, failed = {}, ["price history skipped (IBKR_SKIP_HISTORY)"]
         else:
             history, failed = fetch_price_history(specs, DATA_FROM)
         live = {k: v.get("marketPrice") for k, v in (portfolio or {}).items()}
-        strategy = compute_strategy_metrics(all_rows, rows, history, failed, keep=set(specs),
-                                            live_prices=live)
+        strategy = compute_strategy_metrics(strat_rows, strat_rows, history, failed,
+                                            keep=set(specs), live_prices=live)
         print(f"  [Strategy] {strategy['tickers']} ticker(s), {strategy['trades']} fill(s); "
               f"prices for {len(history)} contract(s)"
               + (f"; missing: {strategy['missing_prices']}" if strategy["missing_prices"] else "")
